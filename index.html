@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Felmérő asszisztens</title>
+<style>
+  :root {
+    --navy: #121633;
+    --bg: #f2f3f7;
+    --bot: #ffffff;
+    --user: #20b69e;
+    --text: #1d2033;
+    --muted: #6b6f85;
+    --accent: #20b69e;
+    --border: #dfe1ea;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column; height: 100dvh;
+  }
+  header {
+    background: var(--navy); color: #fff; padding: 16px 18px 14px;
+  }
+  header h1 { margin: 0 0 4px; font-size: 20px; font-weight: 700; }
+  header p { margin: 0; font-size: 14px; opacity: .85; line-height: 1.4; }
+  .progress { margin-top: 12px; height: 6px; background: rgba(255,255,255,.15); border-radius: 3px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .5s ease; }
+  #log { flex: 1; overflow-y: auto; padding: 16px 14px 8px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 85%; padding: 11px 14px; border-radius: 14px; font-size: 15.5px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word; }
+  .bot { background: var(--bot); align-self: flex-start; border-bottom-left-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+  .user { background: var(--user); color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
+  .bot ul { margin: 6px 0 0; padding-left: 20px; white-space: normal; }
+  .bot li { margin: 3px 0; }
+  .note { font-size: 13px; color: var(--muted); align-self: flex-start; margin: -4px 0 0 4px; }
+  .choices { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 8px; max-width: 92%; }
+  .choices button, .choices label {
+    font: inherit; font-size: 14.5px; border: 1.5px solid var(--accent); color: #0f7a69; background: #fff;
+    padding: 8px 14px; border-radius: 20px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .choices button:active { transform: scale(.97); }
+  .choices label input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+  .choices label.on { background: #e6f7f4; }
+  .choices .send { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .choices.used { opacity: .45; pointer-events: none; }
+  .typing { align-self: flex-start; background: var(--bot); padding: 12px 16px; border-radius: 14px; display: flex; gap: 4px; }
+  .typing span { width: 7px; height: 7px; border-radius: 50%; background: #b8bccb; animation: b 1.2s infinite; }
+  .typing span:nth-child(2) { animation-delay: .15s; } .typing span:nth-child(3) { animation-delay: .3s; }
+  @keyframes b { 0%, 60%, 100% { transform: translateY(0); opacity: .5; } 30% { transform: translateY(-4px); opacity: 1; } }
+  form { display: flex; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: #fff; border-top: 1px solid var(--border); }
+  textarea {
+    flex: 1; font: inherit; font-size: 16px; border: 1px solid var(--border); border-radius: 20px; padding: 10px 14px;
+    resize: none; max-height: 120px; outline: none;
+  }
+  textarea:focus { border-color: var(--accent); }
+  form button { border: 0; background: var(--accent); color: #fff; width: 44px; height: 44px; border-radius: 50%; font-size: 18px; cursor: pointer; flex-shrink: 0; align-self: flex-end; }
+  form button:disabled { opacity: .4; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Felmérő asszisztens 👤</h1>
+  <p>Kb. 4–5 perc. A legtöbb kérdésnél elég egy gombra kattintani.</p>
+  <div class="progress"><div id="bar"></div></div>
+</header>
+<div id="log"></div>
+<form id="f">
+  <textarea id="t" rows="1" placeholder="Itt tudsz válaszolni..."></textarea>
+  <button id="s" type="submit" aria-label="Küldés">➤</button>
+</form>
+<script>
+  // A Chat Trigger webhook címe: az oldal ugyanarról az n8n példányról töltődik be.
+  const CHAT_URL = 'https://n8n-production-bfb4.up.railway.app/webhook/5f3c9a1e-7b2d-4c8e-9a6f-2d1b8e4c7a90/chat';
+
+  const log = document.getElementById('log');
+  const bar = document.getElementById('bar');
+  const input = document.getElementById('t');
+  const sendBtn = document.getElementById('s');
+  let busy = false;
+
+  function newId() {
+    return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
+  }
+  let sessionId;
+  try {
+    sessionId = sessionStorage.getItem('felmeres-session') || newId();
+    sessionStorage.setItem('felmeres-session', sessionId);
+  } catch (e) { sessionId = newId(); }
+
+  function esc(s) {
+    return s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
+  // Egyszerű markdown: félkövér és felsorolás.
+  function md(text) {
+    const lines = esc(text).split('\n');
+    let html = '', inList = false;
+    for (const line of lines) {
+      const m = line.match(/^\s*[-•*]\s+(.*)$/);
+      if (m) {
+        if (!inList) { html += '<ul>'; inList = true; }
+        html += '<li>' + m[1] + '</li>';
+      } else {
+        if (inList) { html += '</ul>'; inList = false; }
+        html += line + '\n';
+      }
+    }
+    if (inList) html += '</ul>';
+    return html.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n+$/, '');
+  }
+  function scroll() { log.scrollTop = log.scrollHeight; }
+
+  function addMsg(text, who) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + who;
+    if (who === 'bot') d.innerHTML = md(text); else d.textContent = text;
+    log.appendChild(d);
+    scroll();
+  }
+
+  function addChoices(options, multi) {
+    const box = document.createElement('div');
+    box.className = 'choices';
+    if (!multi) {
+      options.forEach(o => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = o;
+        b.onclick = () => { box.classList.add('used'); send(o); };
+        box.appendChild(b);
+      });
+    } else {
+      options.forEach(o => {
+        const l = document.createElement('label');
+        const c = document.createElement('input');
+        c.type = 'checkbox'; c.value = o;
+        c.onchange = () => l.classList.toggle('on', c.checked);
+        l.appendChild(c);
+        l.appendChild(document.createTextNode(o));
+        box.appendChild(l);
+      });
+      const s = document.createElement('button');
+      s.type = 'button'; s.className = 'send'; s.textContent = 'Küldés ✓';
+      s.onclick = () => {
+        const picked = [...box.querySelectorAll('input:checked')].map(i => i.value);
+        if (!picked.length) return;
+        box.classList.add('used');
+        send(picked.join(', '));
+      };
+      box.appendChild(s);
+    }
+    log.appendChild(box);
+    scroll();
+  }
+
+  function setProgress(p) {
+    bar.style.width = Math.max(0, Math.min(100, p)) + '%';
+  }
+
+  // A bot üzenetében lévő jelölők feldolgozása:
+  // [HALADÁS: 70]  [VÁLASZTÁS: A | B | C]  [TÖBBVÁLASZTÁS: A | B | C]
+  function handleBot(raw) {
+    let text = String(raw || '');
+    let progress = null, options = null, multi = false;
+
+    text = text.replace(/\[HALADÁS:\s*(\d{1,3})\s*%?\]/gi, (_, p) => { progress = Number(p); return ''; });
+    text = text.replace(/\[(TÖBBVÁLASZTÁS|VÁLASZTÁS):\s*([^\]]+)\]/gi, (_, kind, list) => {
+      options = list.split('|').map(s => s.trim()).filter(Boolean);
+      multi = kind.toUpperCase().startsWith('TÖBB');
+      return '';
+    });
+    text = text.trim();
+
+    if (text) addMsg(text, 'bot');
+    if (progress !== null) {
+      setProgress(progress);
+      if (progress >= 50 && progress < 100) {
+        const n = document.createElement('div');
+        n.className = 'note';
+        n.textContent = progress >= 90 ? `Már csak egy kicsi, ${progress}%-nál tartunk.` : `Már túl vagy a felén, ${progress}%-nál tartunk.`;
+        log.appendChild(n);
+      }
+    }
+    if (options && options.length) addChoices(options, multi);
+    scroll();
+  }
+
+  function typing(on) {
+    let t = document.getElementById('typing');
+    if (on && !t) {
+      t = document.createElement('div');
+      t.id = 'typing'; t.className = 'typing';
+      t.innerHTML = '<span></span><span></span><span></span>';
+      log.appendChild(t); scroll();
+    } else if (!on && t) t.remove();
+  }
+
+  async function send(text) {
+    text = text.trim();
+    if (!text || busy) return;
+    busy = true; sendBtn.disabled = true;
+    document.querySelectorAll('.choices:not(.used)').forEach(c => c.classList.add('used'));
+    addMsg(text, 'user');
+    typing(true);
+    try {
+      const r = await fetch(CHAT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sendMessage', sessionId, chatInput: text }),
+      });
+      const data = await r.json();
+      typing(false);
+      const out = Array.isArray(data) ? (data[0] && data[0].output) : data.output;
+      if (out && String(out).trim()) handleBot(out);
+      else handleBot('Köszönjük, hogy rászántad az idődet! 🙏 Megkaptuk a válaszaidat, hamarosan jelentkezünk.\n[HALADÁS: 100]');
+    } catch (e) {
+      typing(false);
+      addMsg('Hoppá, valami hiba történt a kapcsolatban. Próbáld újra egy kicsit később.', 'bot');
+    }
+    busy = false; sendBtn.disabled = false;
+    input.focus();
+  }
+
+  document.getElementById('f').addEventListener('submit', e => {
+    e.preventDefault();
+    const v = input.value; input.value = ''; input.style.height = '';
+    send(v);
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); document.getElementById('f').requestSubmit(); }
+  });
+  input.addEventListener('input', () => { input.style.height = ''; input.style.height = input.scrollHeight + 'px'; });
+
+  // Nyitó üzenetek
+  addMsg('Szia! 👋 Pár percben arra vagyunk kíváncsiak, mi viszi el a legtöbb időt a munkádban. A végén akár megoldást is találunk rá. 😉', 'bot');
+  addMsg('Kezdjük: mi a munkaköröd, és milyen iparágban dolgozol?', 'bot');
+</script>
+</body>
+</html>
